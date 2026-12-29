@@ -45,7 +45,7 @@ function teamCap(mode) {
 }
 
 function normalizeRace(value) {
-  return value === 'speed' ? 'speed' : 'score';
+  return value === 'speed' || value === 'hold' ? value : 'score';
 }
 
 function speedGoalMeters(mapId) {
@@ -55,11 +55,26 @@ function speedGoalMeters(mapId) {
 }
 
 function matchMs(room) {
-  return room.race === 'speed' ? 90_000 : MATCH_MS;
+  if (room.race === 'speed') return 90_000;
+  if (room.race === 'hold') return 120_000;
+  return MATCH_MS;
+}
+
+function holdTenths(room, now = Date.now()) {
+  if (!room.startedAt) return 0;
+  return Math.max(0, Math.floor((now - room.startedAt) / 100));
 }
 
 function rankValue(room, seat) {
-  return room.race === 'speed' ? Number(seat.y) || 0 : seat.score;
+  if (room.race === 'speed') return Number(seat.y) || 0;
+  if (room.race === 'hold') return (Number(seat.score) || 0) + (Number(seat.y) || 0) * 0.001;
+  return seat.score;
+}
+
+function resultScore(room, seat) {
+  if (room.race === 'speed') return Math.round((Number(seat.y) || 0) * 10) / 10;
+  if (room.race === 'hold') return Math.round(Number(seat.score) || 0) / 10;
+  return seat.score;
 }
 
 function normalizeBotDiff(value) {
@@ -368,7 +383,10 @@ function killBot(room, seat) {
   if (!seat.bot || seat.dead || room.phase !== 'playing') return;
   seat.dead = true;
   seat.alive = false;
-  seat.score = Math.max(seat.score, Math.floor(seatY(seat) * 10));
+  seat.score =
+    room.race === 'hold'
+      ? Math.max(seat.score, holdTenths(room))
+      : Math.max(seat.score, Math.floor(seatY(seat) * 10));
   broadcast(room, {
     type: 'peer_dead',
     id: seat.id,
@@ -376,6 +394,7 @@ function killBot(room, seat) {
     peer: publicSeat(seat),
     roster: roster(room),
   });
+  maybeFinishHold(room);
   finishIfReady(room);
 }
 
@@ -442,7 +461,8 @@ function publishBotState(room, seat) {
   seat.x = ai.x;
   seat.liveY = ai.y;
   seat.y = Math.max(Number(seat.y) || 0, ai.y);
-  seat.score = Math.max(seat.score, Math.floor(ai.y * 10));
+  if (room.race === 'hold') seat.score = Math.max(seat.score, holdTenths(room));
+  else seat.score = Math.max(seat.score, Math.floor(ai.y * 10));
   seat.alive = !seat.dead;
   broadcast(room, {
     type: 'peer_state',
@@ -679,7 +699,9 @@ function tickRooms() {
 function endMatchByTime(room) {
   room.matchTimer = undefined;
   if (room.phase !== 'playing') return;
+  const tenths = holdTenths(room);
   for (const s of room.seats) {
+    if (room.race === 'hold' && !s.dead) s.score = Math.max(s.score, tenths);
     s.dead = true;
     s.alive = false;
   }
@@ -737,6 +759,8 @@ function tryStart(room) {
     room.flood = 0;
     room.pendingHits = [];
     room.speedWinnerId = null;
+    room.holdWinnerId = null;
+    room.holdWinnerTeam = null;
     armBots(room);
     clearMatchTimer(room);
     room.matchTimer = setTimeout(() => endMatchByTime(room), matchMs(room));
@@ -745,10 +769,30 @@ function tryStart(room) {
 
 function teamScore(room, team) {
   const members = room.seats.filter((s) => s.team === team);
-  if (room.race === 'speed') {
-    return members.reduce((best, s) => Math.max(best, rankValue(room, s)), 0);
+  if (room.race === 'speed' || room.race === 'hold') {
+    return members.reduce((best, s) => Math.max(best, resultScore(room, s)), 0);
   }
   return members.reduce((a, s) => a + s.score, 0);
+}
+
+function maybeFinishHold(room) {
+  if (room.race !== 'hold' || room.phase !== 'playing') return;
+  const alive = room.seats.filter((s) => !s.dead);
+  if (isTeamMode(room.mode)) {
+    const teams = new Set(alive.map((s) => s.team));
+    if (teams.size > 1) return;
+    room.holdWinnerTeam = teams.size === 1 ? [...teams][0] : null;
+  } else if (alive.length > 1) {
+    return;
+  } else {
+    room.holdWinnerId = alive[0]?.id || null;
+  }
+  const tenths = holdTenths(room);
+  for (const s of room.seats) {
+    if (!s.dead) s.score = Math.max(s.score, tenths);
+    s.dead = true;
+    s.alive = false;
+  }
 }
 
 function maybeFinishSpeed(room) {
@@ -773,7 +817,9 @@ function finishIfReady(room) {
   clearMatchTimer(room);
   const winnerSeat = room.speedWinnerId
     ? room.seats.find((s) => s.id === room.speedWinnerId)
-    : null;
+    : room.holdWinnerId
+      ? room.seats.find((s) => s.id === room.holdWinnerId)
+      : null;
   if (isTeamMode(room.mode)) {
     const a = teamScore(room, 0);
     const b = teamScore(room, 1);
@@ -784,12 +830,15 @@ function finishIfReady(room) {
       if (room.race === 'speed' && winnerSeat) {
         outcome = s.team === winnerSeat.team ? 'win' : 'lose';
       }
+      if (room.race === 'hold' && room.holdWinnerTeam != null) {
+        outcome = s.team === room.holdWinnerTeam ? 'win' : 'lose';
+      }
       send(s.ws, {
         type: 'result',
         outcome,
         mode: room.mode,
         race: room.race || 'score',
-        yourScore: room.race === 'speed' ? Math.round((Number(s.y) || 0) * 10) / 10 : s.score,
+        yourScore: resultScore(room, s),
         peerScore: opp,
         teamScore: my,
         oppTeamScore: opp,
@@ -804,7 +853,7 @@ function finishIfReady(room) {
     const standings = ranked.map((s) => ({
       id: s.id,
       name: s.name,
-      score: room.race === 'speed' ? Math.round((Number(s.y) || 0) * 10) / 10 : s.score,
+      score: resultScore(room, s),
       char: s.char || 'frog',
     }));
     const topScore = ranked[0] ? rankValue(room, ranked[0]) : 0;
@@ -814,7 +863,7 @@ function finishIfReady(room) {
       const isTop = mine === topScore;
       const tiedTop = ranked.filter((o) => rankValue(room, o) === topScore).length > 1;
       let outcome = isTop ? (tiedTop ? 'draw' : 'win') : 'lose';
-      if (room.race === 'speed' && winnerSeat) {
+      if ((room.race === 'speed' || room.race === 'hold') && winnerSeat) {
         outcome = s.id === winnerSeat.id ? 'win' : 'lose';
       }
       const best = ranked.find((o) => o.id !== s.id);
@@ -823,10 +872,10 @@ function finishIfReady(room) {
         outcome,
         mode: 'ffa',
         race: room.race || 'score',
-        yourScore: room.race === 'speed' ? Math.round(mine * 10) / 10 : s.score,
-        peerScore: best ? (room.race === 'speed' ? Math.round(rankValue(room, best) * 10) / 10 : best.score) : 0,
+        yourScore: resultScore(room, s),
+        peerScore: best ? resultScore(room, best) : 0,
         peerName: best ? best.name : '상대',
-        rank: room.race === 'speed' && winnerSeat ? (s.id === winnerSeat.id ? 1 : rank) : rank,
+        rank: (room.race === 'speed' || room.race === 'hold') && winnerSeat ? (s.id === winnerSeat.id ? 1 : rank) : rank,
         total: ranked.length,
         standings,
         roster: roster(room),
@@ -841,18 +890,17 @@ function finishIfReady(room) {
   const bVal = rankValue(room, b);
   let aOut = aVal === bVal ? 'draw' : aVal > bVal ? 'win' : 'lose';
   let bOut = aVal === bVal ? 'draw' : bVal > aVal ? 'win' : 'lose';
-  if (room.race === 'speed' && winnerSeat) {
+  if ((room.race === 'speed' || room.race === 'hold') && winnerSeat) {
     aOut = winnerSeat.id === a.id ? 'win' : 'lose';
     bOut = winnerSeat.id === b.id ? 'win' : 'lose';
   }
-  const speed = room.race === 'speed';
   send(a.ws, {
     type: 'result',
     outcome: aOut,
     mode: '1v1',
     race: room.race || 'score',
-    yourScore: speed ? Math.round(aVal * 10) / 10 : a.score,
-    peerScore: speed ? Math.round(bVal * 10) / 10 : b.score,
+    yourScore: resultScore(room, a),
+    peerScore: resultScore(room, b),
     peerName: b.name,
     roster: roster(room),
   });
@@ -861,8 +909,8 @@ function finishIfReady(room) {
     outcome: bOut,
     mode: '1v1',
     race: room.race || 'score',
-    yourScore: speed ? Math.round(bVal * 10) / 10 : b.score,
-    peerScore: speed ? Math.round(aVal * 10) / 10 : a.score,
+    yourScore: resultScore(room, b),
+    peerScore: resultScore(room, a),
     peerName: a.name,
     roster: roster(room),
   });
@@ -1198,7 +1246,10 @@ wss.on('connection', (ws) => {
     }
 
     if (type === 'state' && room.phase === 'playing') {
-      seat.score = Math.max(0, Math.floor(Number(msg.score) || 0));
+      seat.score =
+        room.race === 'hold'
+          ? Math.max(seat.score, holdTenths(room))
+          : Math.max(0, Math.floor(Number(msg.score) || 0));
       seat.liveY = Number(msg.y) || 0;
       seat.x = Number(msg.x) || 0;
       seat.y = Math.max(Number(seat.y) || 0, Number(msg.y) || 0);
@@ -1356,7 +1407,10 @@ wss.on('connection', (ws) => {
     if (type === 'dead' && room.phase === 'playing') {
       seat.dead = true;
       seat.alive = false;
-      seat.score = Math.max(seat.score, Math.floor(Number(msg.score) || 0));
+      seat.score =
+        room.race === 'hold'
+          ? Math.max(seat.score, holdTenths(room))
+          : Math.max(seat.score, Math.floor(Number(msg.score) || 0));
       broadcast(room, {
         type: 'peer_dead',
         id: seat.id,
@@ -1364,6 +1418,7 @@ wss.on('connection', (ws) => {
         peer: publicSeat(seat),
         roster: roster(room),
       });
+      maybeFinishHold(room);
       finishIfReady(room);
     }
   });
